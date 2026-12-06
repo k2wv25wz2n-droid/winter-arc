@@ -3,15 +3,15 @@ import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
 import { auth, db } from "./firebase";
 import { getTodayKey } from "./dailyProgress";
 
-type Exercise = { id: string; name: string; sets?: number; reps?: number; weight?: number; minutes?: number; note?: string; phase: "warmup" | "main" | "cooldown" };
+type Exercise = { id: string; name: string; sets?: number; reps?: number; weight?: number; minutes?: number; rest?: number; note?: string; phase: "warmup" | "main" | "cooldown" };
 type Workout = { id: "A" | "B" | "C"; day: string; subtitle: string; exercises: Exercise[] };
 type SetRecord = { weight: string; reps: string; done: boolean };
 type RunData = { duration: string; distance: string; avgHeartRate: string; maxHeartRate: string; effort: string; notes: string; intervals: { distance: string; avgHeartRate: string }[] };
 const emptyRun = (): RunData => ({ duration: "", distance: "", avgHeartRate: "", maxHeartRate: "", effort: "", notes: "", intervals: Array.from({ length: 4 }, () => ({ distance: "", avgHeartRate: "" })) });
 type TrainingId = "A" | "B" | "C" | "RUN" | "INTERVAL";
-type Session = { runData?: RunData; workoutId: string; date: string; sets: Record<string, SetRecord[]>; checks: string[]; finished: boolean; updatedAt: string; startedAt?: string; finishedAt?: string };
+type Session = { exerciseSnapshot?: Exercise[]; runData?: RunData; workoutId: string; date: string; sets: Record<string, SetRecord[]>; checks: string[]; finished: boolean; updatedAt: string; startedAt?: string; finishedAt?: string };
 
-const workouts: Workout[] = [
+const defaultWorkouts: Workout[] = [
   { id: "A", day: "MITTWOCH", subtitle: "GYM A", exercises: [
     { id: "a-run", name: "Laufband", minutes: 5, phase: "warmup" },
     { id: "a-circles-f", name: "Armkreise vorwärts", phase: "warmup" },
@@ -74,7 +74,31 @@ export default function Training() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const userId = auth.currentUser?.uid;
-  const workout = workouts.find((item) => item.id === workoutId);
+  const [workouts, setWorkouts] = useState<Workout[]>(defaultWorkouts);
+  const [plansReady, setPlansReady] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [planBusy, setPlanBusy] = useState(false);
+  const currentPlan = workouts.find((item) => item.id === workoutId);
+  const workout = currentPlan && session.date === date && session.workoutId === workoutId && session.finished ? { ...currentPlan, exercises: session.exerciseSnapshot ?? defaultWorkouts.find(w => w.id === workoutId)?.exercises ?? currentPlan.exercises } : currentPlan;
+  useEffect(() => {
+    if (!userId) return;
+    setPlansReady(false);
+    return onSnapshot(doc(db, "users", userId, "trainingPlans", "gym"), snap => {
+      const saved = snap.data()?.workouts as Workout[] | undefined;
+      setWorkouts(defaultWorkouts.map(w => saved?.find(x => x.id === w.id) ?? w));
+      setPlansReady(true);
+    }, () => { setError("Trainingspläne konnten nicht geladen werden. Firebase-Regeln prüfen."); });
+  }, [userId]);
+  useEffect(() => { setEditing(false); }, [workoutId, date]);
+  async function savePlan(plan: Workout) {
+    if (!userId || !plansReady || planBusy) return;
+    setPlanBusy(true); setError("");
+    try {
+      await setDoc(doc(db, "users", userId, "trainingPlans", "gym"), { workouts: JSON.parse(JSON.stringify(workouts.map(w => w.id === plan.id ? plan : w))) });
+      setEditing(false);
+    } catch (e) { console.error(e); setError("Plan konnte nicht gespeichert werden. Firebase-Regeln prüfen."); }
+    finally { setPlanBusy(false); }
+  }
   const isRun = workoutId === "RUN" || workoutId === "INTERVAL";
   const docId = `${date}_${workoutId}`;
 
@@ -93,7 +117,7 @@ export default function Training() {
     if (!userId) return;
     setHistoryReady(false);
     return onSnapshot(collection(db, "users", userId, "trainingSessions"), (snap) => {
-      setHistory(snap.docs.map((item) => item.data() as Session).filter((item) => item.finished && typeof item.date === "string" && ["A", "B", "C", "RUN", "INTERVAL"].includes(item.workoutId)).sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt)));
+      setHistory(snap.docs.map((item) => item.data() as Session).filter((item) => item.finished && typeof item.date === "string" && ["A", "B", "C", "RUN", "INTERVAL"].includes(item.workoutId)).sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "")));
       setHistoryReady(true);
     }, () => { setError("Trainingshistorie konnte nicht geladen werden."); setHistoryReady(false); });
   }, [userId]);
@@ -108,21 +132,22 @@ export default function Training() {
     const records = new Map<string, { name: string; weight: number; reps: number; date: string }>();
     for (const entry of history) {
       const plan = workouts.find((item) => item.id === entry.workoutId);
-      if (!plan) continue;
-      for (const exercise of plan.exercises) {
+      const original = defaultWorkouts.find(item => item.id === entry.workoutId);
+      const catalog = new Map([...(original?.exercises ?? []), ...(plan?.exercises ?? []), ...(entry.exerciseSnapshot ?? [])].map(ex => [ex.id, ex]));
+      for (const exercise of catalog.values()) {
         for (const set of entry.sets?.[exercise.id] ?? []) {
           if (!set.done) continue;
           const weight = Number(set.weight.replace(",", "."));
           const reps = Number(set.reps);
           if (!set.weight.trim() || !Number.isFinite(weight) || weight <= 0 || !Number.isFinite(reps) || reps <= 0) continue;
-          const key = exercise.name;
+          const key = exercise.id;
           const previous = records.get(key);
-          if (!previous || weight > previous.weight || (weight === previous.weight && reps > previous.reps)) records.set(key, { name: key, weight, reps, date: entry.date });
+          if (!previous || weight > previous.weight || (weight === previous.weight && reps > previous.reps)) records.set(key, { name: exercise.name, weight, reps, date: entry.date });
         }
       }
     }
     return [...records.values()].sort((a, b) => a.name.localeCompare(b.name, "de"));
-  }, [history]);
+  }, [history, workouts]);
 
   async function persist(next: Session) {
     if (!userId || busy || !ready) return;
@@ -130,7 +155,7 @@ export default function Training() {
     setError("");
     const previous = session;
     const timestamp = new Date().toISOString();
-    const savingSession: Session = { ...next, startedAt: next.startedAt ?? session.startedAt ?? timestamp, finishedAt: next.finished ? (session.finishedAt ?? timestamp) : undefined };
+    const savingSession: Session = { ...next, ...(workout ? { exerciseSnapshot: JSON.parse(JSON.stringify(workout.exercises)) } : {}), startedAt: next.startedAt ?? session.startedAt ?? timestamp, finishedAt: next.finished ? (session.finishedAt ?? timestamp) : undefined };
     setSession(savingSession);
     try {
       await setDoc(doc(db, "users", userId, "trainingSessions", docId), { ...savingSession, finishedAt: savingSession.finishedAt ?? null, updatedAt: timestamp });
@@ -145,7 +170,7 @@ export default function Training() {
     void persist({ ...session, checks, finished: false });
   }
   function saveSet(exercise: Exercise, index: number, value: SetRecord) {
-    const entries = Array.from({ length: exercise.sets ?? 0 }, (_, i) => i === index ? value : getSet(session, exercise, i));
+    const entries = Array.from({ length: Math.max(exercise.sets ?? 0, session.sets[exercise.id]?.length ?? 0) }, (_, i) => i === index ? value : getSet(session, exercise, i));
     void persist({ ...session, sets: { ...session.sets, [exercise.id]: entries }, finished: false });
   }
 
@@ -167,6 +192,10 @@ export default function Training() {
         <div><h2 style={{ margin: 0, fontSize: 24 }}>{workout?.subtitle ?? (workoutId === "RUN" ? "Grundlagenausdauer" : "VO₂max – 4 × 4")}</h2><div style={{ color: "#999", fontSize: 12, marginTop: 5 }}>{isRun ? "Messwerte aus Zepp eintragen" : `${done} / ${total} Schritte abgeschlossen`}</div></div>
         <label style={{ fontSize: 12, color: "#aaa" }}>TRAININGSDATUM <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ display: "block", marginTop: 5, padding: 10, borderRadius: 8, border: "1px solid #444", background: "#1a1a1a", color: "#fff", colorScheme: "dark" }} /></label>
       </div>
+      {!isRun && currentPlan && <div style={{ marginBottom: 16 }}>
+        <button type="button" style={smallButton} disabled={!plansReady || busy || planBusy} onClick={() => setEditing(v => !v)}>{editing ? "Bearbeitung schließen" : "✎ Trainingsplan bearbeiten"}</button>
+        {editing && <PlanEditor key={currentPlan.id} plan={currentPlan} busy={planBusy} onSave={savePlan} onCancel={() => setEditing(false)} />}
+      </div>}
       {!isRun && (
         <>
           <div style={{ height: 6, background: "#333", borderRadius: 99, overflow: "hidden", marginBottom: 8 }}>
@@ -181,10 +210,16 @@ export default function Training() {
           const exercises = workout!.exercises.filter((ex) => ex.phase === phase);
           if (!exercises.length) return null;
           return <div key={phase} style={{ marginBottom: 28 }}><div className="eyebrow" style={{ marginBottom: 12 }}>{phase === "warmup" ? "01 / WARM-UP" : phase === "main" ? "02 / WORKOUT" : "03 / COOLDOWN"}</div>
-            {exercises.map((ex) => <ExerciseCard key={ex.id} exercise={ex} session={session} busy={busy} onToggle={() => toggleCheck(ex.id)} onSave={(index, value) => saveSet(ex, index, value)} />)}
+            {exercises.map((ex) => <ExerciseCard key={ex.id} exercise={ex} session={session} busy={busy} past={history.filter(h => h.date < date && h.sets?.[ex.id]?.some(row => row.done))} onCopy={(rows) => {
+              const entries = Array.from({ length: Math.max(ex.sets ?? 0, session.sets[ex.id]?.length ?? 0) }, (_, i) => {
+                const old = getSet(session, ex, i);
+                return i < (ex.sets ?? 0) && !old.done && rows[i]?.done ? { ...rows[i], done: false } : old;
+              });
+              void persist({ ...session, sets: { ...session.sets, [ex.id]: entries }, finished: false });
+            }} onToggle={() => toggleCheck(ex.id)} onSave={(index, value) => saveSet(ex, index, value)} />)}
           </div>;
         })}
-        {!isRun && <p style={{ color: "#888", fontSize: 12, lineHeight: 1.6 }}>Die Übungen und bekannten Werte stammen aus deinen Screenshots. Nicht sichtbare Cooldown-Übungen und fehlende Angaben wurden nicht ergänzt.</p>}
+        {!isRun && <p style={{ color: "#888", fontSize: 12, lineHeight: 1.6 }}>Letzte Werte übernehmen: Bereits abgeschlossene Sätze bleiben unverändert. Neue Werte werden erst durch Speichern als absolviert markiert.</p>}
         <button type="button" disabled={busy} onClick={() => void persist({ ...session, finished: !session.finished })} style={{ width: "100%", marginTop: 12, padding: 17, borderRadius: 10, border: "1px solid #777", background: session.finished ? "#292929" : "#f5f5f5", color: session.finished ? "#fff" : "#111", fontWeight: 800, cursor: "pointer" }}>{session.finished ? "TRAINING ALS ABGESCHLOSSEN MARKIERT ✓" : "TRAINING ABSCHLIESSEN"}</button>
       </>}
       <div style={{ marginTop: 38 }}>
@@ -280,12 +315,22 @@ function RunEditor({ data, interval, busy, onSave }: { data: RunData; interval: 
   </div>;
 }
 
-function ExerciseCard({ exercise, session, busy, onToggle, onSave }: { exercise: Exercise; session: Session; busy: boolean; onToggle: () => void; onSave: (index: number, value: SetRecord) => void }) {
+function ExerciseCard({ exercise, session, busy, past, onCopy, onToggle, onSave }: { exercise: Exercise; session: Session; busy: boolean; past: Session[]; onCopy: (rows: SetRecord[]) => void; onToggle: () => void; onSave: (index: number, value: SetRecord) => void }) {
   const [drafts, setDrafts] = useState<Record<number, SetRecord>>({});
   useEffect(() => { setDrafts({}); }, [exercise.id, session.date, session.workoutId]);
   const checked = session.checks.includes(exercise.id);
+  const [showHistory, setShowHistory] = useState(false);
+  const latest = past[0];
   return <div style={{ background: "#191919", border: "1px solid #333", borderRadius: 12, padding: "16px", marginBottom: 10 }}>
     <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "start" }}><div><div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.45 }}>{exercise.name}</div><div style={{ color: "#999", fontSize: 12, marginTop: 5 }}>{exercise.minutes ? `${exercise.minutes} Minuten` : exercise.sets ? `${exercise.sets} × ${exercise.reps ?? "–"}${exercise.weight !== undefined ? ` · ${displayNumber(String(exercise.weight))} kg Startgewicht` : ""}` : exercise.note ?? "Ohne Vorgabe"}</div>{exercise.note && exercise.sets && <div style={{ color: "#999", fontSize: 12, marginTop: 5 }}>{exercise.note}</div>}</div>{!exercise.sets && <button type="button" disabled={busy} onClick={onToggle} style={{ flexShrink: 0, borderRadius: 8, border: "1px solid #555", padding: "9px 12px", background: checked ? "#f5f5f5" : "#292929", color: checked ? "#111" : "#fff", cursor: "pointer" }}>{checked ? "✓ Erledigt" : "Erledigt"}</button>}</div>
+    {exercise.rest !== undefined && <p style={{color:"#aaa",fontSize:12}}>Satzpause: {exercise.rest} Sek.</p>}
+    {!!exercise.sets && latest && <div style={{marginTop:12,padding:12,background:"#222",borderRadius:8}}>
+      <div style={{color:"#aaa",fontSize:12}}>LETZTES TRAINING · {formatDate(latest.date)}</div>
+      <SetHistoryRows rows={latest.sets[exercise.id]} />
+      <button type="button" style={smallButton} disabled={busy || session.finished} onClick={() => { setDrafts({}); onCopy(latest.sets[exercise.id]); }}>Letzte Werte übernehmen</button>{" "}
+      <button type="button" style={smallButton} onClick={() => setShowHistory(v=>!v)}>{showHistory ? "Historie schließen" : "Gesamte Historie"}</button>
+      {showHistory && past.map(h => <div key={`${h.date}_${h.workoutId}`} style={{borderTop:"1px solid #444",marginTop:10,paddingTop:10}}><strong>{formatDate(h.date)} · Gym {h.workoutId}</strong><SetHistoryRows rows={h.sets[exercise.id]}/></div>)}
+    </div>}
     {exercise.sets && <div style={{ marginTop: 14 }}><div style={{ display: "grid", gridTemplateColumns: "35px minmax(0, 1fr) minmax(0, 1fr) 78px", gap: 8, color: "#999", fontSize: 10, marginBottom: 8 }}><span>SATZ</span><span>KG</span><span>WDH.</span><span>STATUS</span></div>{Array.from({ length: exercise.sets }, (_, index) => {
       const stored = getSet(session, exercise, index);
       const value = drafts[index] ?? stored;
@@ -306,4 +351,27 @@ function getDurationMinutes(session: Session): number | null {
   const end = Date.parse(session.finishedAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
   return Math.round((end - start) / 60_000);
+}
+
+const smallButton: React.CSSProperties = { padding: "9px 12px", margin: "4px 0", borderRadius: 8, border: "1px solid #555", background: "#292929", color: "#fff", cursor: "pointer" };
+function SetHistoryRows({rows}: {rows: SetRecord[]}) {
+  return <div style={{fontSize:13,margin:"8px 0"}}>{rows.map((r,i) => r.done ? <div key={i}>Satz {i+1}: {r.weight ? `${displayNumber(r.weight)} kg` : "Ohne Gewichtsangabe"} × {r.reps || "–"} Wdh.</div> : null)}</div>;
+}
+function PlanEditor({plan,busy,onSave,onCancel}: {plan:Workout;busy:boolean;onSave:(p:Workout)=>void;onCancel:()=>void}) {
+  const [draft,setDraft] = useState<Workout>(()=>({...plan,exercises:plan.exercises.map(e=>({...e}))}));
+  const update = (id:string, patch:Partial<Exercise>) => setDraft(p=>({...p,exercises:p.exercises.map(e=>e.id===id?{...e,...patch}:e)}));
+  const move = (id:string, direction:number) => setDraft(p=>{const a=[...p.exercises];const i=a.findIndex(e=>e.id===id);let j=i+direction;while(j>=0&&j<a.length&&a[j].phase!==a[i].phase)j+=direction;if(j>=0&&j<a.length)[a[i],a[j]]=[a[j],a[i]];return {...p,exercises:a};});
+  const add = () => setDraft(p=>({...p,exercises:[...p.exercises,{id:crypto.randomUUID(),name:"",phase:"main",sets:3,reps:10}]}));
+  const valid = draft.exercises.every(e=>e.name.trim() && (e.sets===undefined || Number.isInteger(e.sets)&&e.sets>=1&&e.sets<=50) && [e.reps,e.weight,e.minutes,e.rest].every(n=>n===undefined||Number.isFinite(n)&&n>=0));
+  return <div style={{background:"#191919",border:"1px solid #444",borderRadius:12,padding:14,marginTop:12}}>
+    <h3>Gym {plan.id} bearbeiten</h3><p style={{color:"#aaa",fontSize:12}}>Änderungen gelten für zukünftige und offene Trainings. Abgeschlossene Trainings behalten ihren gespeicherten Plan, soweit vorhanden.</p>
+    {(["warmup","main","cooldown"] as const).map(phase=><div key={phase}><h4>{phase==="warmup"?"Warm-up":phase==="main"?"Hauptteil":"Cooldown"}</h4>{draft.exercises.filter(e=>e.phase===phase).map(e=><div key={e.id} style={{borderTop:"1px solid #444",padding:"12px 0"}}>
+      <label>Übungsname<input style={inputStyle} value={e.name} onChange={v=>update(e.id,{name:v.target.value})}/></label>
+      <label>Phase<select style={inputStyle} value={e.phase} onChange={v=>update(e.id,{phase:v.target.value as Exercise["phase"]})}><option value="warmup">Warm-up</option><option value="main">Hauptteil</option><option value="cooldown">Cooldown</option></select></label>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(100px,1fr))",gap:8,marginTop:8}}>{([ ["sets","Sätze"],["reps","Wdh."],["weight","Startgewicht kg"],["minutes","Dauer Min."],["rest","Pause Sek."] ] as const).map(([k,label])=><label key={k} style={{fontSize:12}}>{label}<input type="number" min={k==="sets"?1:0} step={k==="weight"?"any":1} style={inputStyle} value={e[k]??""} onChange={v=>update(e.id,{[k]:v.target.value===""?undefined:Number(v.target.value)})}/></label>)}</div>
+      <label style={{fontSize:12}}>Notiz<input style={inputStyle} value={e.note??""} onChange={v=>update(e.id,{note:v.target.value})}/></label>
+      <button type="button" style={smallButton} onClick={()=>move(e.id,-1)}>↑</button>{" "}<button type="button" style={smallButton} onClick={()=>move(e.id,1)}>↓</button>{" "}<button type="button" style={smallButton} onClick={()=>{if(window.confirm("Übung aus dem Plan entfernen? Gespeicherte Sätze bleiben erhalten."))setDraft(p=>({...p,exercises:p.exercises.filter(x=>x.id!==e.id)}));}}>Entfernen</button>
+    </div>)}</div>)}
+    <button type="button" style={smallButton} onClick={add}>+ Übung hinzufügen</button><div style={{marginTop:12}}><button type="button" style={smallButton} disabled={!valid||busy} onClick={()=>onSave({...draft,exercises:draft.exercises.map(e=>({...e,name:e.name.trim()}))})}>{busy?"Speichert …":"Plan speichern"}</button>{" "}<button type="button" style={smallButton} disabled={busy} onClick={onCancel}>Abbrechen</button></div>
+  </div>;
 }
