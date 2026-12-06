@@ -9,7 +9,7 @@ type SetRecord = { weight: string; reps: string; done: boolean };
 type RunData = { duration: string; distance: string; avgHeartRate: string; maxHeartRate: string; effort: string; notes: string; intervals: { distance: string; avgHeartRate: string }[] };
 const emptyRun = (): RunData => ({ duration: "", distance: "", avgHeartRate: "", maxHeartRate: "", effort: "", notes: "", intervals: Array.from({ length: 4 }, () => ({ distance: "", avgHeartRate: "" })) });
 type TrainingId = "A" | "B" | "C" | "RUN" | "INTERVAL";
-type Session = { exerciseSnapshot?: Exercise[]; runData?: RunData; workoutId: string; date: string; sets: Record<string, SetRecord[]>; checks: string[]; finished: boolean; updatedAt: string; startedAt?: string; finishedAt?: string };
+type Session = { exerciseComments?: Record<string, string>; exerciseSnapshot?: Exercise[]; runData?: RunData; workoutId: string; date: string; sets: Record<string, SetRecord[]>; checks: string[]; finished: boolean; updatedAt: string; startedAt?: string; finishedAt?: string };
 
 const defaultWorkouts: Workout[] = [
   { id: "A", day: "MITTWOCH", subtitle: "GYM A", exercises: [
@@ -210,7 +210,7 @@ export default function Training() {
           const exercises = workout!.exercises.filter((ex) => ex.phase === phase);
           if (!exercises.length) return null;
           return <div key={phase} style={{ marginBottom: 28 }}><div className="eyebrow" style={{ marginBottom: 12 }}>{phase === "warmup" ? "01 / WARM-UP" : phase === "main" ? "02 / WORKOUT" : "03 / COOLDOWN"}</div>
-            {exercises.map((ex) => <ExerciseCard key={ex.id} exercise={ex} session={session} busy={busy} past={history.filter(h => h.date < date && h.sets?.[ex.id]?.some(row => row.done))} onCopy={(rows) => {
+            {exercises.map((ex) => <ExerciseCard key={ex.id} exercise={ex} session={session} busy={busy} past={history.filter(h => h.date < date && (h.sets?.[ex.id]?.some(row => row.done) || h.exerciseComments?.[ex.id]?.trim() || h.checks?.includes(ex.id)))} onComment={(comment) => persist({ ...session, exerciseComments: { ...session.exerciseComments, [ex.id]: comment } })} onCopy={(rows) => {
               const entries = Array.from({ length: Math.max(ex.sets ?? 0, session.sets[ex.id]?.length ?? 0) }, (_, i) => {
                 const old = getSet(session, ex, i);
                 return i < (ex.sets ?? 0) && !old.done && rows[i]?.done ? { ...rows[i], done: false } : old;
@@ -315,28 +315,51 @@ function RunEditor({ data, interval, busy, onSave }: { data: RunData; interval: 
   </div>;
 }
 
-function ExerciseCard({ exercise, session, busy, past, onCopy, onToggle, onSave }: { exercise: Exercise; session: Session; busy: boolean; past: Session[]; onCopy: (rows: SetRecord[]) => void; onToggle: () => void; onSave: (index: number, value: SetRecord) => void }) {
+function ExerciseCard({ exercise, session, busy, past, onCopy, onToggle, onSave, onComment }: { exercise: Exercise; session: Session; busy: boolean; past: Session[]; onComment: (comment: string) => Promise<void>; onCopy: (rows: SetRecord[]) => void; onToggle: () => void; onSave: (index: number, value: SetRecord) => void }) {
   const [drafts, setDrafts] = useState<Record<number, SetRecord>>({});
   useEffect(() => { setDrafts({}); }, [exercise.id, session.date, session.workoutId]);
   const checked = session.checks.includes(exercise.id);
   const [showHistory, setShowHistory] = useState(false);
   const latest = past[0];
+  const latestSets = past.find(h => h.sets?.[exercise.id]?.some(row => row.done));
+  const latestComment = past.find(h => h.exerciseComments?.[exercise.id]?.trim());
+  const savedComment = session.exerciseComments?.[exercise.id] ?? "";
+  const [comment, setComment] = useState(savedComment);
+  useEffect(() => { setComment(savedComment); }, [savedComment, session.date, session.workoutId, exercise.id]);
   return <div style={{ background: "#191919", border: "1px solid #333", borderRadius: 12, padding: "16px", marginBottom: 10 }}>
     <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "start" }}><div><div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.45 }}>{exercise.name}</div><div style={{ color: "#999", fontSize: 12, marginTop: 5 }}>{exercise.minutes ? `${exercise.minutes} Minuten` : exercise.sets ? `${exercise.sets} × ${exercise.reps ?? "–"}${exercise.weight !== undefined ? ` · ${displayNumber(String(exercise.weight))} kg Startgewicht` : ""}` : exercise.note ?? "Ohne Vorgabe"}</div>{exercise.note && exercise.sets && <div style={{ color: "#999", fontSize: 12, marginTop: 5 }}>{exercise.note}</div>}</div>{!exercise.sets && <button type="button" disabled={busy} onClick={onToggle} style={{ flexShrink: 0, borderRadius: 8, border: "1px solid #555", padding: "9px 12px", background: checked ? "#f5f5f5" : "#292929", color: checked ? "#111" : "#fff", cursor: "pointer" }}>{checked ? "✓ Erledigt" : "Erledigt"}</button>}</div>
     {exercise.rest !== undefined && <p style={{color:"#aaa",fontSize:12}}>Satzpause: {exercise.rest} Sek.</p>}
-    {!!exercise.sets && latest && <div style={{marginTop:12,padding:12,background:"#222",borderRadius:8}}>
+    {latest && <div style={{marginTop:12,padding:12,background:"#222",borderRadius:8}}>
       <div style={{color:"#aaa",fontSize:12}}>LETZTES TRAINING · {formatDate(latest.date)}</div>
-      <SetHistoryRows rows={latest.sets[exercise.id]} />
-      <button type="button" style={smallButton} disabled={busy || session.finished} onClick={() => { setDrafts({}); onCopy(latest.sets[exercise.id]); }}>Letzte Werte übernehmen</button>{" "}
+      <SetHistoryRows rows={latest.sets?.[exercise.id] ?? []} />
+      {latestComment && <div style={{margin:"10px 0",padding:10,borderLeft:"2px solid #aaa",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}><div style={{fontSize:11,color:"#aaa",marginBottom:5}}>LETZTER KOMMENTAR · {formatDate(latestComment.date)}</div>{latestComment.exerciseComments?.[exercise.id]}</div>}
+      {exercise.sets && latestSets && <button type="button" style={smallButton} disabled={busy || session.finished} onClick={() => { setDrafts({}); onCopy(latestSets.sets[exercise.id]); }}>Werte vom {formatDate(latestSets.date)} übernehmen</button>}{" "}
       <button type="button" style={smallButton} onClick={() => setShowHistory(v=>!v)}>{showHistory ? "Historie schließen" : "Gesamte Historie"}</button>
-      {showHistory && past.map(h => <div key={`${h.date}_${h.workoutId}`} style={{borderTop:"1px solid #444",marginTop:10,paddingTop:10}}><strong>{formatDate(h.date)} · Gym {h.workoutId}</strong><SetHistoryRows rows={h.sets[exercise.id]}/></div>)}
+      {showHistory && <WeightHistory past={past} exerciseId={exercise.id}/>}
+      {showHistory && past.map(h => <div key={`${h.date}_${h.workoutId}`} style={{borderTop:"1px solid #444",marginTop:10,paddingTop:10}}><strong>{formatDate(h.date)} · Gym {h.workoutId}</strong><SetHistoryRows rows={h.sets?.[exercise.id] ?? []}/>{h.exerciseComments?.[exercise.id] && <p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontSize:13}}>{h.exerciseComments[exercise.id]}</p>}</div>)}
     </div>}
     {exercise.sets && <div style={{ marginTop: 14 }}><div style={{ display: "grid", gridTemplateColumns: "35px minmax(0, 1fr) minmax(0, 1fr) 78px", gap: 8, color: "#999", fontSize: 10, marginBottom: 8 }}><span>SATZ</span><span>KG</span><span>WDH.</span><span>STATUS</span></div>{Array.from({ length: exercise.sets }, (_, index) => {
       const stored = getSet(session, exercise, index);
       const value = drafts[index] ?? stored;
       return <div key={index} style={{ display: "grid", gridTemplateColumns: "35px minmax(0, 1fr) minmax(0, 1fr) 78px", gap: 8, alignItems: "center", marginBottom: 8 }}><span style={{ color: "#aaa", fontSize: 12 }}>{index + 1}</span><input aria-label={`Gewicht Satz ${index + 1} ${exercise.name}`} inputMode="decimal" value={value.weight} placeholder="–" onChange={(e) => setDrafts((prev) => ({ ...prev, [index]: { ...value, weight: e.target.value } }))} style={inputStyle} /><input aria-label={`Wiederholungen Satz ${index + 1} ${exercise.name}`} inputMode="numeric" value={value.reps} placeholder="–" onChange={(e) => setDrafts((prev) => ({ ...prev, [index]: { ...value, reps: e.target.value } }))} style={inputStyle} /><button type="button" disabled={busy} onClick={() => { const next = { ...value, done: !stored.done || JSON.stringify({ weight: value.weight, reps: value.reps }) !== JSON.stringify({ weight: stored.weight, reps: stored.reps }) }; onSave(index, next); setDrafts((prev) => { const updated = { ...prev }; delete updated[index]; return updated; }); }} style={{ padding: "11px 3px", background: stored.done ? "#f5f5f5" : "#292929", color: stored.done ? "#111" : "#eee", border: "1px solid #555", borderRadius: 7, fontSize: 11, cursor: "pointer" }}>{stored.done ? "✓ / Ändern" : "Speichern"}</button></div>;
     })}</div>}
+    <div style={{marginTop:14,borderTop:"1px solid #333",paddingTop:12}}>
+      <label style={{fontSize:12,color:"#bbb"}}>Kommentar für das nächste Training<textarea rows={2} style={{...inputStyle,display:"block",marginTop:6,resize:"vertical"}} value={comment} onChange={e=>setComment(e.target.value)} placeholder="Gewicht erhöhen? Technik, Sitzhöhe, Belastungsgefühl …" /></label>
+      <button type="button" style={smallButton} disabled={busy || comment===savedComment} onClick={()=>void onComment(comment.trim())}>Kommentar speichern</button>
+      {comment===savedComment && savedComment && <span style={{fontSize:12,color:"#aaa",marginLeft:8}}>✓ Gespeichert</span>}
+    </div>
   </div>;
+}
+function WeightHistory({past,exerciseId}: {past:Session[];exerciseId:string}) {
+  const points = [...past].reverse().flatMap(h=>{
+    const weights=(h.sets?.[exerciseId]??[]).filter(r=>r.done && r.weight.trim()).map(r=>Number(r.weight.replace(",","."))).filter(n=>Number.isFinite(n)&&n>=0);
+    return weights.length ? [{date:h.date,kg:Math.max(...weights)}] : [];
+  });
+  if (!points.length) return null;
+  const max=Math.max(1,...points.map(p=>p.kg));
+  const x=(i:number)=>points.length===1?160:38+i*266/(points.length-1);
+  const y=(kg:number)=>110-kg/max*88;
+  return <div style={{marginTop:12}}><div style={{fontSize:12,color:"#aaa"}}>Höchstes absolviertes Satzgewicht (kg)</div><svg viewBox="0 0 320 140" role="img" aria-label="Gewichtsentwicklung" style={{width:"100%",maxHeight:180}}><path d="M38 18 V110 H304" fill="none" stroke="#777"/><text x="3" y="25" fill="#aaa" fontSize="10">{max}</text><text x="15" y="113" fill="#aaa" fontSize="10">0</text><polyline points={points.map((p,i)=>`${x(i)},${y(p.kg)}`).join(" ")} fill="none" stroke="#eee" strokeWidth="2"/>{points.map((p,i)=><circle key={i} cx={x(i)} cy={y(p.kg)} r="3" fill="#eee"><title>{formatDate(p.date)}: {p.kg} kg</title></circle>)}<text x="38" y="130" fill="#aaa" fontSize="10">{formatDate(points[0].date)}</text>{points.length>1 && <text x="304" y="130" textAnchor="end" fill="#aaa" fontSize="10">{formatDate(points[points.length-1].date)}</text>}</svg></div>;
 }
 const inputStyle: React.CSSProperties = { minWidth: 0, width: "100%", boxSizing: "border-box", border: "1px solid #454545", borderRadius: 7, padding: "11px 7px", background: "#262626", color: "#fff", fontSize: 14 };
 
